@@ -1,0 +1,51 @@
+{
+  "name": "ipa-manager",
+  "version": "1.0.0",
+  "description": "Скачивание IPA из покупок App Store и установка на iPhone",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node scripts/fetch-ipatool.mjs && electron .",
+    "dist": "node scripts/fetch-ipatool.mjs && electron-builder --mac"
+  },
+  "dependencies": {
+    "appium-ios-device": "^3.1.26"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "IPA Manager",
+  "private": true,
+  "build": {
+    "appId": "local.ipamanager",
+    "productName": "IPA Manager",
+    "files": [
+      "src/**/*",
+      "package.json",
+      "!node_modules/sharp/**",
+      "!node_modules/@img/**"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/bin",
+        "to": "bin"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.utilities",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "universal"
+          ]
+        }
+      ],
+      "identity": null,
+      "x64ArchFiles": "**/bin/ipatool"
+    },
+    "directories": {
+      "output": "dist"
+    }
+  }
+}

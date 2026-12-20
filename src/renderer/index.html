@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>IPA Manager</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="login" class="login" hidden>
+  <div class="login-hero">
+    <div class="brand"><span class="logo light"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 20h14"/></svg></span>IPA Manager</div>
+    <div>
+      <h1>Все ваши покупки. Даже удалённые.</h1>
+      <p>Скачивайте IPA из своей истории App Store и ставьте на iPhone по USB.</p>
+    </div>
+    <small>Пароль передаётся только в ipatool на этом Mac</small>
+  </div>
+  <div class="login-side">
+    <form id="loginForm" class="login-form">
+      <h2>Вход в Apple ID</h2>
+      <div id="step1">
+        <label>Email<input id="em" type="email" autocomplete="username" placeholder="name@icloud.com" required></label>
+        <label>Пароль<input id="pw" type="password" autocomplete="current-password" placeholder="••••••••" required></label>
+      </div>
+      <div id="step2" class="code-box" hidden>
+        <span>Код отправлен на ваши устройства Apple</span>
+        <input id="cd" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" aria-label="Код подтверждения">
+      </div>
+      <button id="lbtn" class="btn primary big">Войти</button>
+      <button type="button" id="back" class="btn ghost" hidden>Назад</button>
+      <p id="lmsg" class="msg" aria-live="polite"></p>
+    </form>
+  </div>
+</div>
+
+<div id="shell" class="shell" hidden>
+  <nav class="side" aria-label="Разделы">
+    <div class="brand"><span class="logo"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 20h14"/></svg></span>IPA Manager</div>
+    <button class="nav active" data-view="purchases"><svg viewBox="0 0 24 24"><path d="M6 7h12l-1 13H7L6 7z"/><path d="M9 7a3 3 0 016 0"/></svg>Покупки<span id="cntPur" class="count"></span></button>
+    <button class="nav" data-view="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>Поиск в App Store</button>
+    <button class="nav" data-view="library"><svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2.5"/><path d="M11 18h2"/></svg>Библиотека<span id="cntLib" class="count"></span></button>
+    <div class="account">
+      <div class="who"><div id="avatar" class="avatar"></div><div class="who-text"><b id="accName"></b><span id="accEmail"></span></div></div>
+      <div class="checks">
+        <span><i class="dot ok"></i>ipatool — вход выполнен</span>
+        <span id="siteCheck"><i class="dot"></i>Сайт Apple — не проверен</span>
+      </div>
+      <div class="row2"><button id="logout" class="btn ghost sm">Выйти</button><button id="siteReset" class="btn ghost sm" title="Сбросить вход на сайте Apple">Сброс сайта</button></div>
+    </div>
+  </nav>
+
+  <main>
+    <section id="v-purchases" class="view">
+      <header class="head">
+        <div><h1>Покупки</h1><span id="purStats" class="sub">Загружаю…</span></div>
+        <div class="actions">
+          <button id="impBtn" class="btn">Импорт HAR</button>
+          <button id="refreshBtn" class="btn primary"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 11-2.3-5.7"/><path d="M20 4v5h-5"/></svg>Обновить</button>
+        </div>
+      </header>
+      <div id="banner" class="banner" hidden><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 11-2.3-5.7"/><path d="M20 4v5h-5"/></svg><span id="bannerText"></span></div>
+      <div class="toolbar">
+        <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="pf" placeholder="Название, bundle id или ID" aria-label="Фильтр"></label>
+        <div class="chips" role="group" aria-label="Фильтр">
+          <button class="chip on" data-f="all">Все</button><button class="chip" data-f="removed">Удалённые</button><button class="chip" data-f="site">Только с сайта</button>
+        </div>
+      </div>
+      <div id="pur" class="grid"></div>
+    </section>
+
+    <section id="v-search" class="view" hidden>
+      <header class="head"><div><h1>Поиск в App Store</h1><span class="sub">По названию, bundle id или числовому ID</span></div></header>
+      <form id="searchForm" class="toolbar"><label class="search wide"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="q" placeholder="Например, Telegram или 686449807" aria-label="Запрос"></label><button class="btn primary">Найти</button></form>
+      <div id="res" class="grid"></div>
+    </section>
+
+    <section id="v-library" class="view lib" hidden>
+      <div class="lib-main">
+        <header class="head"><div><h1>Библиотека</h1><span id="libStats" class="sub"></span></div>
+          <div class="actions"><button id="openDir" class="btn">Открыть папку</button></div></header>
+        <div id="lib" class="list"></div>
+      </div>
+      <aside class="lib-side">
+        <div class="device">
+          <div class="device-top"><span class="cap">Устройство</span><button id="devRefresh" class="icon-btn dark" aria-label="Обновить устройства"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 11-2.3-5.7"/><path d="M20 4v5h-5"/></svg></button></div>
+          <div id="devBox"></div>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <aside id="jobsPanel" class="jobs" hidden>
+    <h2>Задачи</h2>
+    <div id="jobs"></div>
+  </aside>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

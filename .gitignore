@@ -1,0 +1,8 @@
+node_modules/
+dist/
+resources/bin/
+.DS_Store
+# локальные данные старой версии
+.purchase_history/
+site_purchases.json
+downloads/
