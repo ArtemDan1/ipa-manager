@@ -23,14 +23,25 @@ function setJob(id, patch) {
   send('job', job);
   return job;
 }
-function startJob(title, kind, fn) {
+const cancels = new Map();
+function startJob(title, kind, fn, { cancelable = false } = {}) {
   const id = crypto.randomUUID().slice(0, 8);
-  setJob(id, { title, kind, status: 'running', progress: null, log: '' });
+  const ctl = { cancelled: false, onCancel: null };
+  if (cancelable) cancels.set(id, ctl);
+  setJob(id, { title, kind, status: 'running', progress: null, log: '', cancelable });
   Promise.resolve()
-    .then(() => fn((p) => setJob(id, p)))
+    .then(() => fn((p) => setJob(id, p), ctl))
     .then((log) => setJob(id, { status: 'done', progress: 1, log: log || '' }))
-    .catch((e) => setJob(id, { status: 'error', log: String(e.message || e) }));
+    .catch((e) => setJob(id, ctl.cancelled ? { status: 'cancelled', log: 'Отменено' } : { status: 'error', log: String(e.message || e) }))
+    .finally(() => cancels.delete(id));
   return id;
+}
+function cancelJob(id) {
+  const ctl = cancels.get(id);
+  if (!ctl) return false;
+  ctl.cancelled = true;
+  ctl.onCancel && ctl.onCancel();
+  return true;
 }
 
 // ---------- ipatool ----------
@@ -43,9 +54,14 @@ function ipatoolPath() {
   return 'ipatool';
 }
 
-function ipatool(args, { timeout = 600_000, onLine } = {}) {
+const children = new Set();
+function killChildren() { for (const c of children) try { c.kill('SIGKILL'); } catch { /* gone */ } children.clear(); }
+
+function ipatool(args, { timeout = 600_000, onLine, onSpawn } = {}) {
   return new Promise((resolve) => {
     const child = spawn(ipatoolPath(), [...args, '--format', 'json', '--non-interactive'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    children.add(child); onSpawn && onSpawn(child);
+    child.on('exit', () => children.delete(child));
     let out = '';
     let last = null;
     const onData = (buf) => {
@@ -180,6 +196,7 @@ async function ipatoolPurchases() {
 
 const purchaseCache = new Map();
 let historyJob = null;
+let historyWin = null;
 
 async function purchases({ refresh }) {
   const acc = await authInfo();
@@ -222,6 +239,9 @@ const EMPTY = /no (?:eligible |recent )?purchases|no results|you (?:have no|have
 const SIGNIN_HOSTS = ['idmsa.apple.com', 'appleid.apple.com', 'account.apple.com'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const HLOG = path.join(USER_DIR, 'history-sync.log');
+const hlog = (...a) => { try { fs.appendFileSync(HLOG, `${new Date().toISOString()} ${a.join(' ')}\n`); } catch { /* ignore */ } };
+
 function startHistorySync(email) {
   if (historyJob && jobs.get(historyJob)?.status === 'running') return historyJob;
   historyJob = startJob('История покупок Apple', 'history', async (update) => {
@@ -238,13 +258,20 @@ async function collectHistory(email, progress) {
   const ses = session.fromPartition(`persist:apple-${accountKey(email)}`);
   const hw = new BrowserWindow({
     width: 1000, height: 760, show: false, title: 'Apple — история покупок', parent: win,
-    webPreferences: { session: ses, contextIsolation: true, sandbox: true },
+    webPreferences: { session: ses, contextIsolation: true, sandbox: true, backgroundThrottling: false },
   });
+  historyWin = hw;
+  // (re)enable network capture once a renderer exists, and after every renderer swap
+  const enableNet = () => dbg.sendCommand('Network.enable', { maxResourceBufferSize: 50 << 20, maxTotalBufferSize: 200 << 20 }).catch((e) => hlog('network', e.message));
+  hw.webContents.on('did-start-navigation', (d) => { if (d.isMainFrame) enableNet(); });
+  hw.webContents.on('dom-ready', enableNet);
+  hw.webContents.setUserAgent(hw.webContents.getUserAgent().replace(/\s*(Electron|ipa-manager|IPA Manager)\/\S+/gi, ''));
   const found = {}; const identities = new Set(); const typed = new Set();
   const pending = new Map(); let responses = 0; let lastResponse = 0;
   const dbg = hw.webContents.debugger;
-  dbg.attach('1.3');
-  await dbg.sendCommand('Network.enable');
+  hlog('start', email);
+  // not awaited: before the first navigation there is no renderer and the command never answers
+  try { dbg.attach('1.3'); } catch (e) { hlog('debugger', e.message); }
   dbg.on('message', async (_e, method, params) => {
     if (method === 'Network.responseReceived') {
       const host = new URL(params.response.url).hostname;
@@ -260,9 +287,10 @@ async function collectHistory(email, progress) {
           const items = {}; walkItems(data, items);
           if (Object.keys(items).length || /purchase|order|history/i.test(new URL(url).pathname)) {
             Object.assign(found, appsOnly(items)); responses++; lastResponse = Date.now();
+            hlog('json', new URL(url).pathname, 'items', Object.keys(items).length, 'apps total', Object.keys(found).length);
           }
         }
-      } catch { /* body unavailable after redirect */ }
+      } catch (e) { hlog('body', url, e.message); }
       pending.delete(params.requestId);
     } else if (method === 'Network.loadingFailed') pending.delete(params.requestId);
   });
@@ -282,15 +310,19 @@ async function collectHistory(email, progress) {
   };
 
   try {
-    await hw.loadURL(HISTORY_URL);
     progress('Открываю историю покупок Apple…');
-    let deadline = Date.now() + 300_000; let shown = false;
+    // don't await: Apple's page may never fire did-finish-load (long-polling, redirects)
+    hw.loadURL(HISTORY_URL).catch((e) => hlog('loadURL', e.message));
+    hw.webContents.on('did-navigate', (_e, u) => hlog('navigate', u));
+    hw.webContents.on('did-fail-load', (_e, c, d, u) => hlog('fail', c, d, u));
+    let deadline = Date.now() + 300_000; let shown = false; const t0 = Date.now();
+    const reveal = (msg) => { if (!shown) { hlog('show', hw.webContents.getURL()); hw.show(); hw.focus(); shown = true; progress(msg); } };
     for (;;) {
       if (hw.isDestroyed()) throw new Error('Окно Apple закрыто. Нажмите «Обновить», чтобы повторить.');
       if (Date.now() > deadline) throw new Error('Не дождался входа на сайте Apple. Повторите обновление.');
       if (onHistory() && (responses || EMPTY.test(await bodyText()))) break;
       for (const f of signinFrames()) {
-        if (!shown) { hw.show(); shown = true; progress(`Войдите на сайте Apple как ${email} — данные подтянутся сами.`); }
+        reveal(`Войдите на сайте Apple как ${email} — данные подтянутся сами.`);
         try {
           const val = await f.executeJavaScript(`(() => {
             const el = document.querySelector('input#account_name_text_field, input[autocomplete="username"]');
@@ -309,12 +341,14 @@ async function collectHistory(email, progress) {
           }
         } catch { /* frame navigated */ }
       }
-      await checkIdentity().catch((e) => { throw e; });
+      // sign-in form not detected (other host/iframe, button "Sign in") — show the window anyway
+      if (Date.now() - t0 > 4000) reveal(`Войдите на сайте Apple как ${email} в открывшемся окне — данные подтянутся сами.`);
+      await checkIdentity();
       await sleep(600);
     }
     // only a typed email from the moment of sign-in counts; frames are gone now
     await checkIdentity();
-    if (shown) hw.hide();
+    hlog('history page ready, responses', responses);
 
     let stable = 0; deadline = Date.now() + 600_000;
     while (Date.now() < deadline) {
@@ -328,14 +362,20 @@ async function collectHistory(email, progress) {
           if (el.scrollHeight > el.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(el).overflowY)) el.scrollTop = el.scrollHeight;
         }
         window.scrollTo(0, document.documentElement.scrollHeight);
+        const rows = document.querySelectorAll('li, [role=row], [class*=purchase], [class*=item]');
+        if (rows.length) rows[rows.length - 1].scrollIntoView({ block: 'end' });
         return !!btn;
       })()`).catch(() => false);
+      const [ww, wh] = hw.getContentSize();
+      for (let i = 0; i < 6; i++) hw.webContents.sendInputEvent({ type: 'mouseWheel', x: Math.round(ww / 2), y: Math.round(wh / 2), deltaX: 0, deltaY: -800 });
+      if (clicked) hlog('clicked more');
       await sleep(1800);
       await checkIdentity();
       if (before !== `${Object.keys(found).length}/${responses}` || clicked || pending.size || Date.now() - lastResponse < 5000) {
         stable = 0; progress(`Получаю историю Apple… приложений: ${Object.keys(found).length}`);
-      } else if (++stable >= 4) break;
+      } else if (++stable >= 6) break;
     }
+    hlog('done scrolling, apps', Object.keys(found).length, 'responses', responses);
     if (!Object.keys(found).length && !EMPTY.test(await bodyText())) throw new Error('Apple не вернула записи приложений. Повторите обновление.');
 
     // Final account check: if the site exposed no email, compare with ipatool's own purchase list.
@@ -372,24 +412,106 @@ function importFile(text, email) {
 // ---------- download / library ----------
 function download({ id, bundle, name }) {
   const target = id ? ['-i', String(id)] : ['-b', bundle];
-  return startJob(`Скачивание · ${name || bundle || id}`, 'download', async (update) => {
-    const r = await ipatool(['download', ...target, '-o', DL_DIR, '--purchase'], {
-      timeout: 1_800_000,
-      onLine: (j) => { if (typeof j.progress === 'number') update({ progress: j.progress / 100 }); },
-    });
+  return startJob(`Скачивание · ${name || bundle || id}`, 'download', async (update, ctl) => {
+    const acc = await authInfo();
+    const info = id ? await appInfo(id).catch(() => null) : null;
+    if (ctl.cancelled) throw new Error('Отменено');
+    const total = info?.size || 0;
+    const t0 = Date.now();
+    // ipatool writes "<name>.ipa.tmp" plus "<name>.ipa.tmp.ipatool-parts/" — measure them for progress
+    const tmpBytes = async () => {
+      let sum = 0;
+      const walk = async (p) => {
+        const st = await fsp.stat(p).catch(() => null);
+        if (!st || st.mtimeMs < t0 - 5000) return;
+        if (st.isDirectory()) for (const f of await fsp.readdir(p).catch(() => [])) await walk(path.join(p, f));
+        else sum += st.size;
+      };
+      for (const f of await fsp.readdir(DL_DIR)) if (f.includes('.tmp')) await walk(path.join(DL_DIR, f));
+      return sum;
+    };
+    const tick = setInterval(async () => {
+      const b = await tmpBytes().catch(() => 0);
+      if (!b) return;
+      const mb = (x) => Math.round(x / 1e6);
+      update(total ? { progress: Math.min(0.99, b / total), log: `${mb(b)} из ${mb(total)} МБ` } : { log: `${mb(b)} МБ` });
+    }, 1000);
+    let r;
+    try {
+      r = await ipatool(['download', ...target, '-o', DL_DIR, '--purchase'], {
+        timeout: 1_800_000,
+        onSpawn: (child) => { ctl.onCancel = () => child.kill('SIGKILL'); },
+        onLine: (j) => { if (typeof j.progress === 'number') update({ progress: j.progress / 100 }); },
+      });
+    } finally { clearInterval(tick); }
+    if (ctl.cancelled) {
+      for (const f of await fsp.readdir(DL_DIR)) {
+        if (!f.includes('.tmp')) continue;
+        const p = path.join(DL_DIR, f); const st = await fsp.stat(p).catch(() => null);
+        if (st && st.mtimeMs >= t0 - 5000) await fsp.rm(p, { recursive: true, force: true });
+      }
+      throw new Error('Отменено');
+    }
     const ok = r.code === 0 && r.json && r.json.success !== false && r.json.level !== 'error';
     if (!ok) throw new Error(messages(r.out) || 'Ошибка скачивания');
+    if (r.json.output) {
+      const meta = readMeta();
+      meta[path.basename(r.json.output)] = { ...(info || {}), account: acc.email || '', name: (name && !/^ID \d+$/.test(name) ? name : info?.name) || '', bundleID: info?.bundleID || bundle || '' };
+      writeMeta(meta);
+    }
     send('library-changed');
     return r.json.output || '';
+  }, { cancelable: true });
+}
+
+const META_FILE = path.join(DL_DIR, '.meta.json');
+const readMeta = () => { try { return JSON.parse(fs.readFileSync(META_FILE, 'utf8')); } catch { return {}; } };
+const writeMeta = (m) => fs.writeFileSync(META_FILE, JSON.stringify(m));
+// ipatool names files "<bundle>_<id>_<ver>.ipa" or "<id>_<ver>.ipa"
+const idFromFile = (f) => (f.match(/(?:^|_)(\d{6,})_/) || [])[1];
+
+async function appInfo(id) {
+  for (const country of ['ru', 'us']) {
+    const [x] = await itunes('lookup', { id, country }).catch(() => []);
+    if (x) return { size: Number(x.fileSizeBytes) || 0, name: x.trackName, icon: x.artworkUrl100 || x.artworkUrl60 || '', bundleID: x.bundleId, version: x.version };
+  }
+  return null;
+}
+
+// name/bundle from iTunesMetadata.plist inside the IPA (works for apps removed from App Store)
+function ipaMeta(file) {
+  return new Promise((resolve) => {
+    const { execFile } = require('child_process');
+    execFile('/usr/bin/unzip', ['-p', file, 'iTunesMetadata.plist'], { encoding: 'buffer', maxBuffer: 8 << 20 }, (err, plist) => {
+      if (err || !plist.length) return resolve(null);
+      const p = execFile('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], (e, out) => {
+        try { const d = JSON.parse(out); resolve({ name: d.itemName || '', bundleID: d.softwareVersionBundleId || '', icon: d.artworkURL || '' }); } catch { resolve(null); }
+      });
+      p.stdin.end(plist);
+    });
   });
 }
 
 async function library() {
   const names = (await fsp.readdir(DL_DIR)).filter((f) => f.endsWith('.ipa'));
+  const meta = readMeta(); let dirty = false;
   const items = await Promise.all(names.map(async (file) => {
     const st = await fsp.stat(path.join(DL_DIR, file));
-    return { file, size: st.size, mtime: st.mtimeMs };
+    const id = idFromFile(file);
+    if (!meta[file]?.checked) {
+      const local = await ipaMeta(path.join(DL_DIR, file));
+      const web = id ? await appInfo(id).catch(() => null) : null;
+      let site = null;
+      if (id && !web?.icon) { const acc = await authInfo().catch(() => ({})); if (acc.logged) site = readHistory(acc.email)[id] || null; }
+      const m = meta[file] || {};
+      meta[file] = { ...m, checked: true, name: m.name || local?.name || web?.name || site?.name || '', bundleID: m.bundleID || local?.bundleID || web?.bundleID || '', icon: m.icon || web?.icon || local?.icon || site?.icon || '' };
+      dirty = true;
+    }
+    const m = meta[file] || {};
+    const version = (file.match(/_([\d.]+)\.ipa$/) || [])[1] || '';
+    return { file, size: st.size, mtime: st.mtimeMs, account: m.account || '', id: id || '', name: m.name || '', icon: m.icon || '', bundleID: m.bundleID || '', version };
   }));
+  if (dirty) writeMeta(meta);
   items.sort((a, b) => b.mtime - a.mtime);
   return { items, dir: DL_DIR };
 }
@@ -399,15 +521,26 @@ const ios = () => require('appium-ios-device');
 async function devices() {
   try {
     const { utilities } = ios();
-    const udids = await utilities.getConnectedDevices();
-    const list = await Promise.all(udids.map(async (udid) => {
+    const { Usbmux, getDefaultSocket } = require('appium-ios-device/build/lib/usbmux');
+    const mux = new Usbmux(await getDefaultSocket());
+    let raw;
+    try { raw = await mux.listDevices(); } finally { mux.close(); }
+    // usbmuxd also lists phones paired over Wi-Fi; one phone can appear twice (USB + Network)
+    const byUdid = new Map();
+    for (const d of raw) {
+      const p = d.Properties || {}; const udid = p.SerialNumber; if (!udid) continue;
+      const usb = p.ConnectionType === 'USB';
+      if (!byUdid.has(udid) || usb) byUdid.set(udid, usb ? 'USB' : 'Wi-Fi');
+    }
+    const list = await Promise.all([...byUdid].map(async ([udid, conn]) => {
       try {
         const info = await utilities.getDeviceInfo(udid);
-        return { udid, name: info.DeviceName || udid, ios: info.ProductVersion || '', model: info.ProductType || '' };
+        return { udid, conn, name: info.DeviceName || udid, ios: info.ProductVersion || '', model: info.ProductType || '' };
       } catch (e) {
-        return { udid, name: 'iPhone', ios: '', error: 'Разблокируйте iPhone и нажмите «Доверять»' };
+        return { udid, conn, name: 'iPhone', ios: '', error: 'Разблокируйте iPhone и нажмите «Доверять»' };
       }
     }));
+    list.sort((a, b) => (a.conn === 'USB' ? 0 : 1) - (b.conn === 'USB' ? 0 : 1));
     return { devices: list };
   } catch (e) { return { devices: [], error: e.message }; }
 }
@@ -446,9 +579,11 @@ function install({ udid, file }) {
 const handlers = {
   'auth:info': () => authInfo(),
   'auth:login': (b) => authLogin(b),
+  cancel: (id) => ({ ok: cancelJob(id) }),
   'auth:logout': async () => { await ipatool(['auth', 'revoke'], { timeout: 30_000 }); return { ok: true }; },
   'site:reset': async () => {
     const acc = await authInfo();
+    if (historyWin && !historyWin.isDestroyed()) historyWin.destroy();
     if (acc.logged) await session.fromPartition(`persist:apple-${accountKey(acc.email)}`).clearStorageData();
     return { ok: true };
   },
@@ -465,7 +600,11 @@ const handlers = {
   library: () => library(),
   devices: () => devices(),
   install: (b) => ({ job: install(b) }),
-  delete: async ({ file }) => { await fsp.rm(path.join(DL_DIR, path.basename(file)), { force: true }); return { ok: true }; },
+  delete: async ({ file }) => {
+    await fsp.rm(path.join(DL_DIR, path.basename(file)), { force: true });
+    const meta = readMeta(); delete meta[path.basename(file)]; writeMeta(meta);
+    return { ok: true };
+  },
   reveal: ({ file }) => { file ? shell.showItemInFolder(path.join(DL_DIR, path.basename(file))) : shell.openPath(DL_DIR); return { ok: true }; },
   jobs: () => [...jobs.values()],
 };
@@ -475,8 +614,10 @@ for (const [name, fn] of Object.entries(handlers)) {
   });
 }
 
+const ICON = path.join(__dirname, '..', 'build', 'icon.png');
 app.whenReady().then(() => {
-  win = new BrowserWindow({
+  if (process.platform === 'darwin' && !app.isPackaged && fs.existsSync(ICON)) app.dock.setIcon(ICON);
+  win = new BrowserWindow({ icon: ICON,
     width: 1280, height: 820, minWidth: 900, minHeight: 600, title: 'IPA Manager',
     titleBarStyle: 'hiddenInset', backgroundColor: '#FAFAF8',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true },
@@ -485,3 +626,8 @@ app.whenReady().then(() => {
   win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
 });
 app.on('window-all-closed', () => app.quit());
+app.on('before-quit', killChildren);
+process.on('exit', killChildren);
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { killChildren(); app.quit(); });
+// ipatool left over from a crashed/force-killed previous run of this app
+try { require('child_process').execFileSync('/usr/bin/pkill', ['-f', `ipatool .*${USER_DIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`]); } catch { /* none */ }

@@ -58,7 +58,6 @@ $('#loginForm').addEventListener('submit', async (e) => {
 });
 $('#back').onclick = () => showLogin();
 $('#logout').onclick = async () => { await call('auth:logout'); account = null; pur = []; showLogin(); };
-$('#siteReset').onclick = async () => { await call('site:reset'); setSite('idle', 'Сайт Apple — сессия сброшена'); };
 
 function setSite(state, text) {
   const t = { idle: 'Сайт Apple — не проверен', run: 'Сайт Apple — проверяю…', ok: 'Сайт Apple — тот же аккаунт', bad: 'Сайт Apple — другой аккаунт' };
@@ -103,12 +102,6 @@ function card(a, i, src = 'pur') {
 $('#pf').oninput = renderPur;
 $$('.chip').forEach((c) => c.onclick = () => { filter = c.dataset.f; $$('.chip').forEach((x) => x.classList.toggle('on', x === c)); renderPur(); });
 $('#refreshBtn').onclick = () => loadPur(true);
-$('#impBtn').onclick = async () => {
-  try {
-    const r = await call('import');
-    if (r) { banner('ok', `Найдено в файле: ${r.found}, всего сохранено: ${r.total}`); loadPur(false); }
-  } catch (e) { banner('err', e.message); }
-};
 function banner(kind, text) {
   const b = $('#banner');
   b.hidden = !text; b.className = 'banner ' + kind; $('#bannerText').textContent = text || '';
@@ -141,11 +134,16 @@ async function loadLib() {
   const total = r.items.reduce((s, x) => s + x.size, 0);
   $('#cntLib').textContent = r.items.length || '';
   $('#libStats').textContent = `${r.items.length} ${plural(r.items.length, 'файл', 'файла', 'файлов')} · ${fmtSize(total)}`;
-  $('#lib').innerHTML = r.items.map((f) => `<div class="item">${icon({ name: f.file.replace(/^\d+_/, '') }, 'sm')}
-    <div class="card-body"><b>${esc(f.file.replace(/\.ipa$/, ''))}</b><span class="mono">${fmtSize(f.size)}</span></div>
+  $('#lib').innerHTML = r.items.map((f) => {
+    const title = f.name || f.file.replace(/\.ipa$/, '');
+    const sub = [f.bundleID || (f.id && `ID ${f.id}`), f.version && 'v' + f.version, fmtSize(f.size)].filter(Boolean).join(' · ');
+    const acc = f.account ? `<span class="acc" title="Скачано с Apple ID">Apple ID: ${esc(f.account)}</span>` : '<span class="acc">Apple ID: неизвестен</span>';
+    return `<div class="item">${icon({ name: title, icon: f.icon }, 'sm')}
+    <div class="card-body"><b>${esc(title)}</b><span class="mono">${esc(sub)}</span>${acc}</div>
     <button class="btn primary sm" data-inst="${esc(f.file)}">Установить</button>
     <button class="icon-btn" data-reveal="${esc(f.file)}" aria-label="Показать в Finder"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></svg></button>
-    <button class="icon-btn danger" data-del="${esc(f.file)}" aria-label="Удалить"><svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13"/></svg></button></div>`).join('')
+    <button class="icon-btn danger" data-del="${esc(f.file)}" aria-label="Удалить"><svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13"/></svg></button></div>`;
+  }).join('')
     || '<div class="empty">Пока пусто — скачайте что-нибудь из покупок</div>';
 }
 async function loadDevs() {
@@ -155,8 +153,13 @@ async function loadDevs() {
   if (!devs.find((d) => d.udid === selDev)) selDev = devs[0]?.udid || '';
   $('#devBox').innerHTML = devs.map((d) => `<button class="dev ${d.udid === selDev ? 'sel' : ''}" data-dev="${esc(d.udid)}">
     <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg>
-    <span><b>${esc(d.name)}</b><small>${esc(d.error || (d.ios ? 'iOS ' + d.ios + ' · USB' : 'USB'))}</small></span><i class="dot"></i></button>`).join('')
+    <span><b>${esc(d.name)}</b><small>${esc(d.error || [d.ios && 'iOS ' + d.ios, d.conn === 'USB' ? 'USB' : 'Wi‑Fi (та же сеть)'].filter(Boolean).join(' · '))}</small></span><i class="dot"></i></button>`).join('')
     || '<div class="dev-empty">Подключите iPhone по USB, разблокируйте его и нажмите «Доверять».</div>';
+  $('#devBox').insertAdjacentHTML('beforeend', `<details class="dev-hint"><summary>Как подключить без провода</summary><ol>
+    <li>Один раз подключите iPhone кабелем, разблокируйте и нажмите «Доверять».</li>
+    <li>В Finder выберите iPhone → вкладка «Основные» → включите «Показывать этот iPhone, когда он подключен к Wi‑Fi».</li>
+    <li>Отключите кабель. Пока iPhone и Mac в одной сети, он будет здесь с пометкой «Wi‑Fi».</li></ol>
+    <small>Чужие iPhone без «Доверять» не видны — так устроена защита iOS. По Wi‑Fi держите iPhone разблокированным.</small></details>`);
 }
 $('#devRefresh').onclick = loadDevs;
 $('#openDir').onclick = () => call('reveal', {});
@@ -187,16 +190,17 @@ function onJob(j) {
 function renderJobs() {
   const list = [...jobs.values()].filter((j) => j.kind !== 'history').reverse();
   $('#jobsPanel').hidden = !list.length;
-  const st = { running: 'В процессе', done: 'Готово', error: 'Ошибка' };
+  const st = { running: 'В процессе', done: 'Готово', error: 'Ошибка', cancelled: 'Отменено' };
   $('#jobs').innerHTML = list.map((j) => {
     const pct = j.status === 'running' ? (j.progress != null ? Math.round(j.progress * 100) : null) : 100;
     return `<div class="job ${j.status}"><div class="job-top"><span title="${esc(j.title)}">${esc(j.title)}</span>
       <span class="job-st">${j.status === 'running' && pct != null ? pct + '%' : st[j.status]}</span>
-      ${j.status !== 'running' ? `<button class="job-x" data-jx="${esc(j.id)}" aria-label="Скрыть">✕</button>` : ''}</div>
+      ${j.status !== 'running' ? `<button class="job-x" data-jx="${esc(j.id)}" aria-label="Скрыть">✕</button>` : j.cancelable ? `<button class="job-cancel" data-jc="${esc(j.id)}">Отменить</button>` : ''}</div>
       <div class="bar ${pct == null ? 'ind' : ''}"><i style="width:${pct ?? 30}%"></i></div>
-      ${j.log && j.status !== 'done' ? `<div class="job-log">${esc(j.log)}</div>` : ''}</div>`;
+      ${j.log && !['done', 'cancelled'].includes(j.status) ? `<div class="job-log">${esc(j.log)}</div>` : ''}</div>`;
   }).join('');
 }
+document.addEventListener('click', (e) => { const c = e.target.closest('[data-jc]'); if (c) { c.disabled = true; call('cancel', c.dataset.jc); } });
 document.addEventListener('click', (e) => { const x = e.target.closest('[data-jx]'); if (x) { jobs.delete(x.dataset.jx); renderJobs(); } });
 
 window.api.on('job', onJob);

@@ -131,3 +131,12 @@ main{flex:1;min-width:0;overflow:auto}
 .job.done .job-st{color:var(--ok)}.job.error .job-st{color:#C2410C}
 .job-log{font-size:12px;color:var(--mute);white-space:pre-wrap;word-break:break-word;max-height:80px;overflow:auto}
 .job-x{border:0;background:none;color:var(--mute);padding:0 2px}
+
+.acc{font-size:12px;color:var(--muted,#7A7A85)}
+.job-cancel{border:1px solid var(--line);background:#fff;border-radius:6px;font-size:12px;padding:2px 8px;cursor:pointer}
+.job-cancel:hover{border-color:#D33;color:#B22}
+.job.cancelled .bar i{background:#BBB}
+.dev-hint{margin-top:10px;font-size:12px;color:#A8A8B3;line-height:1.45}
+.dev-hint summary{cursor:pointer;color:#C9C9D2}
+.dev-hint ol{margin:8px 0 6px;padding-left:18px}
+.dev-hint li{margin-bottom:4px}

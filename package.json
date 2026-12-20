@@ -5,7 +5,8 @@
   "main": "src/main.js",
   "scripts": {
     "start": "node scripts/fetch-ipatool.mjs && electron .",
-    "dist": "node scripts/fetch-ipatool.mjs && electron-builder --mac"
+    "dist": "node scripts/fetch-ipatool.mjs && electron-builder --mac",
+    "icon": "electron scripts/make-icon.js"
   },
   "dependencies": {
     "appium-ios-device": "^3.1.26"
@@ -42,7 +43,8 @@
         }
       ],
       "identity": null,
-      "x64ArchFiles": "**/bin/ipatool"
+      "x64ArchFiles": "**/bin/ipatool",
+      "icon": "build/icon.icns"
     },
     "directories": {
       "output": "dist"
