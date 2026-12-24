@@ -14,7 +14,7 @@ const DL = '<svg viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5M5 20h14"/></
 const fmtSize = (b) => b > 1e9 ? (b / 1e9).toFixed(1).replace('.', ',') + ' ГБ' : Math.round(b / 1e6) + ' МБ';
 const plural = (n, a, b, c) => { const m = n % 10, h = n % 100; return m === 1 && h !== 11 ? a : m >= 2 && m <= 4 && (h < 12 || h > 14) ? b : c; };
 
-let account = null, pur = [], filter = 'all', devs = [], selDev = '';
+let account = null, pur = [], subs = [], filter = 'all', devs = [], selDev = '';
 const jobs = new Map();
 
 // ---------- auth ----------
@@ -45,21 +45,22 @@ $('#loginForm').addEventListener('submit', async (e) => {
   const code = two ? $('#cd').value.trim() : '';
   if (two && !/^\d{6}$/.test(code)) { $('#lmsg').textContent = 'Введите 6 цифр'; return; }
   $('#lbtn').disabled = true; $('#lmsg').className = 'msg';
-  $('#lmsg').textContent = (code ? 'Проверяю код…' : 'Вхожу…') + ' Это может занять 1–2 минуты.';
+  $('#lmsg').textContent = (code ? 'Проверяю код…' : 'Проверяю пароль и вхожу…') + ' Это может занять 1–2 минуты.';
   try {
     const r = await call('auth:login', { email: $('#em').value.trim(), password: $('#pw').value, code });
     if (r.ok) { $('#pw').value = ''; $('#cd').value = ''; return init(); }
     if (r.need2fa && !code) {
       $('#step1').hidden = true; $('#step2').hidden = false; $('#back').hidden = false;
+      $('#pwHint').hidden = r.checked;
       $('#lbtn').textContent = 'Подтвердить'; $('#lmsg').textContent = ''; $('#cd').focus(); return;
     }
     $('#lmsg').className = 'msg err';
-    $('#lmsg').textContent = (code ? 'Код не подошёл или устарел. ' : '') + (r.log || 'Не удалось войти');
+    $('#lmsg').textContent = r.log || 'Не удалось войти';
   } catch (err) { $('#lmsg').className = 'msg err'; $('#lmsg').textContent = err.message; }
   finally { $('#lbtn').disabled = false; }
 });
-$('#back').onclick = () => showLogin();
-$('#logout').onclick = async () => { await call('auth:logout'); account = null; pur = []; showLogin(); };
+$('#back').onclick = () => { showLogin(); $('#pw').select(); };
+$('#logout').onclick = async () => { await call('auth:logout'); account = null; pur = []; subs = []; showLogin(); };
 
 function setSite(state, text) {
   const t = { idle: 'Сайт Apple — не проверен', run: 'Сайт Apple — проверяю…', ok: 'Сайт Apple — тот же аккаунт', bad: 'Сайт Apple — другой аккаунт' };
@@ -75,29 +76,37 @@ $$('.nav').forEach((b) => b.onclick = () => {
 });
 
 // ---------- purchases ----------
+let purSeq = 0;
 async function loadPur(refresh) {
-  const btn = $('#refreshBtn');
-  btn.disabled = true; btn.classList.add('spin');
-  if (!pur.length) $('#pur').innerHTML = '<div class="empty">Загружаю покупки…</div>';
+  const seq = ++purSeq;
+  if (!pur.length && !subs.length) $('#pur').innerHTML = '<div class="empty">Загружаю покупки…</div>';
   try {
     const r = await call('purchases', { refresh });
-    pur = r.apps;
+    if (seq !== purSeq) return;
+    pur = r.apps; subs = r.subs;
     if (r.warning) banner('err', r.warning);
     renderPur();
   } catch (e) { banner('err', e.message); }
-  finally { btn.disabled = false; btn.classList.remove('spin'); }
 }
-function renderPur() {
-  const rm = pur.filter((a) => a.removed).length, site = pur.filter((a) => a.site).length;
-  $('#purStats').textContent = `${pur.length} ${plural(pur.length, 'приложение', 'приложения', 'приложений')} · ${rm} удалено из App Store · ${site} только с сайта Apple`;
-  $('#cntPur').textContent = pur.length || '';
+const visible = () => {
   const f = $('#pf').value.trim().toLowerCase();
-  const list = pur.filter((a) => (filter === 'all' || a[filter]) && `${a.name} ${a.bundleID} ${a.id}`.toLowerCase().includes(f));
-  $('#pur').innerHTML = list.map((a, i) => card(a, i)).join('') || '<div class="empty">Ничего не найдено</div>';
+  const list = filter === 'subs' ? subs : filter === 'removed' ? pur.filter((a) => a.removed) : pur;
+  return list.filter((a) => `${a.name} ${a.bundleID || ''} ${a.dev} ${a.id}`.toLowerCase().includes(f));
+};
+function renderPur() {
+  const rm = pur.filter((a) => a.removed).length;
+  $('#purStats').textContent = `${pur.length} ${plural(pur.length, 'приложение', 'приложения', 'приложений')} · ${rm} удалено из App Store · ${subs.length} ${plural(subs.length, 'подписка', 'подписки', 'подписок')}`;
+  $('#cntPur').textContent = pur.length || '';
+  const empty = !pur.length && !subs.length ? 'История покупок загружается с сайта Apple' : 'Ничего не найдено';
+  $('#pur').innerHTML = visible().map((a, i) => (filter === 'subs' ? subCard(a) : card(a, i))).join('') || `<div class="empty">${empty}</div>`;
+}
+const day = (d) => d && d.slice(0, 10);
+function subCard(a) {
+  return `<div class="card">${icon(a)}<div class="card-body"><b>${esc(a.name)}</b><span class="sub">${esc([a.dev, day(a.date)].filter(Boolean).join(' · '))}</span></div></div>`;
 }
 function card(a, i, src = 'pur') {
-  const meta = [a.bundleID || `ID ${a.id}`, a.version && 'v' + a.version, a.date && a.date.slice(0, 10), a.dev].filter(Boolean).join(' · ');
-  const tags = [a.removed && '<span class="tag bad">Удалено из App Store</span>', a.site && '<span class="tag">С сайта Apple</span>', a.note && `<span class="tag bad">${esc(a.note)}</span>`].filter(Boolean).join('');
+  const meta = [a.bundleID || `ID ${a.id}`, a.version && 'v' + a.version, day(a.date), a.dev].filter(Boolean).join(' · ');
+  const tags = [a.removed && '<span class="tag bad">Удалено из App Store</span>', a.note && `<span class="tag bad">${esc(a.note)}</span>`].filter(Boolean).join('');
   return `<div class="card">${icon(a)}<div class="card-body"><b>${esc(a.name)}</b><span class="sub">${esc(meta)}</span>${tags ? `<div class="tags">${tags}</div>` : ''}</div>
     <button class="icon-btn round" data-dl="${src}:${i}" aria-label="Скачать ${esc(a.name)}" title="Скачать">${DL}</button></div>`;
 }
@@ -123,7 +132,7 @@ document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-dl]');
   if (!b) return;
   const [src, i] = b.dataset.dl.split(':');
-  const a = (src === 'pur' ? pur.filter((x) => (filter === 'all' || x[filter]) && `${x.name} ${x.bundleID} ${x.id}`.toLowerCase().includes($('#pf').value.trim().toLowerCase())) : found)[+i];
+  const a = (src === 'pur' ? visible() : found)[+i];
   b.disabled = true;
   try { await call('download', { id: Number(a.id) || 0, bundle: a.bundleID, name: a.name }); }
   catch (err) { localJob('Скачивание · ' + a.name, err.message); }
@@ -182,6 +191,8 @@ function localJob(title, error) { onJob({ id: 'l' + Date.now(), title, status: '
 function onJob(j) {
   jobs.set(j.id, j);
   if (j.kind === 'history') {
+    $('#refreshBtn').disabled = j.status === 'running';
+    $('#refreshBtn').classList.toggle('spin', j.status === 'running');
     if (j.status === 'running') { banner('running', j.log || 'Собираю историю с сайта Apple…'); setSite('run'); }
     else if (j.status === 'done') { banner('ok', j.log); setSite('ok'); }
     else { banner('err', j.log); setSite(/другой Apple ID|выполнен вход в/.test(j.log) ? 'bad' : 'idle'); }

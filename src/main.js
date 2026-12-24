@@ -6,6 +6,10 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const { ipaMeta } = require('./ipa-meta');
+const { installIpa } = require('./install');
+const { loginResult, messages } = require('./auth');
+const { createHistory, categorize } = require('./history');
+const { checkPassword } = require('./password-check');
 
 const WIN = process.platform === 'win32';
 const IPATOOL_BIN = WIN ? 'ipatool.exe' : 'ipatool';
@@ -111,10 +115,6 @@ function ipatool(args, { timeout = 600_000, onLine, onSpawn } = {}) {
   });
 }
 
-const messages = (out) => out.split('\n').map((l) => {
-  try { const d = JSON.parse(l); return d.error || d.message || ''; } catch { return l.trim(); }
-}).filter(Boolean).join('\n').slice(-600);
-
 async function authInfo() {
   const { code, out, json } = await ipatool(['auth', 'info'], { timeout: 30_000 });
   if (code === 0 && json && json.email) return { logged: true, email: json.email, name: json.name || '' };
@@ -124,12 +124,13 @@ async function authInfo() {
 async function authLogin({ email, password, code }) {
   const args = ['auth', 'login', '-e', email, '-p', password];
   if (code) args.push('--auth-code', code);
-  const r = await ipatool(args);
-  const low = r.out.toLowerCase();
-  const need2fa = ['2fa code is required', 'auth code', 'verification code'].some((k) => low.includes(k));
-  const acc = await authInfo();
-  const ok = r.code === 0 && acc.logged;
-  return { ok, need2fa: need2fa && !ok, log: messages(r.out) };
+  let checked = false;
+  if (!code) {
+    const verdict = await checkPassword(email, password, hlog);
+    if (verdict === 'wrong') return { ok: false, need2fa: false, log: 'Неверный email или пароль.' };
+    checked = verdict === 'right';
+  }
+  return { ...loginResult(await ipatool(args), code), checked };
 }
 
 // ---------- iTunes ----------
@@ -168,30 +169,6 @@ function saveHistory(email, found) {
   return Object.keys(merged).length;
 }
 
-function walkItems(obj, out) {
-  if (Array.isArray(obj)) { for (const v of obj) walkItems(v, out); return; }
-  if (!obj || typeof obj !== 'object') return;
-  const aid = obj.adamId ?? obj.adamID ?? obj.itemId ?? obj.trackId;
-  let name = obj.name ?? obj.title ?? obj.itemName ?? obj.trackName ?? obj.nameForDisplay;
-  if (typeof name !== 'string' && obj.localizedContent && typeof obj.localizedContent === 'object') {
-    name = obj.localizedContent.nameForDisplay || obj.localizedContent.name;
-  }
-  if (aid && /^\d+$/.test(String(aid)) && typeof name === 'string') {
-    let icon = '';
-    for (const [k, v] of Object.entries(obj)) {
-      if (typeof v === 'string' && v.startsWith('http') && /artwork|icon|mzstatic|image/i.test(k + v)) { icon = v; break; }
-      if (v && typeof v === 'object' && !Array.isArray(v)) {
-        const hit = Object.values(v).find((x) => typeof x === 'string' && x.includes('mzstatic'));
-        if (hit) { icon = hit; break; }
-      }
-    }
-    icon = icon.replace('{w}', '120').replace('{h}', '120').replace('{c}', 'bb').replace('-{q}', '').replace('{q}', '').replace('{f}', 'png');
-    out[String(aid)] = { id: Number(aid), name, icon, kind: String(obj.kind || obj.mediaType || obj.itemType || ''), date: String(obj.purchaseDate || obj.date || '') };
-  }
-  for (const v of Object.values(obj)) walkItems(v, out);
-}
-const appsOnly = (found) => Object.fromEntries(Object.entries(found).filter(([, v]) => !/song|album|book|movie|tv|music|subscription|in-?app|macapp/i.test(v.kind)));
-
 // emails Apple's own JSON exposes for the signed-in account
 function collectIdentities(obj, out, depth = 0) {
   if (!obj || typeof obj !== 'object' || depth > 12) return;
@@ -201,58 +178,51 @@ function collectIdentities(obj, out, depth = 0) {
   }
 }
 
-// ---------- ipatool purchases ----------
-async function ipatoolPurchases() {
-  const apps = []; const seen = new Set();
-  for (let page = 1; ; page++) {
-    const r = await ipatool(['list-purchases', '--platform', 'iphone', '-l', '100', '-p', String(page)], { timeout: 180_000 });
-    if (r.code !== 0 || !r.json) throw new Error(messages(r.out) || 'Не удалось загрузить покупки App Store');
-    const chunk = r.json.apps || [];
-    const fresh = chunk.filter((a) => !seen.has(String(a.id)));
-    chunk.forEach((a) => seen.add(String(a.id)));
-    apps.push(...fresh);
-    if (!chunk.length || (r.json.totalCount != null && apps.length >= r.json.totalCount) || chunk.length < 100) break;
-    if (!fresh.length) throw new Error('App Store повторил страницу списка покупок');
-  }
-  return apps;
-}
-
-const purchaseCache = new Map();
+// ---------- purchases ----------
 let historyJob = null;
 let historyWin = null;
+// records of the sync in progress, shown before the sync has finished and saved them
+const liveHistory = new Map();
+// adamId -> App Store listing, or null when the app is no longer there
+const storeCache = new Map();
+
+async function lookupStore(ids) {
+  const missing = ids.filter((id) => !storeCache.has(id));
+  for (let i = 0; i < missing.length; i += 150) {
+    const chunk = missing.slice(i, i + 150);
+    const hit = new Map();
+    for (const country of ['ru', 'us']) {
+      const rest = chunk.filter((id) => !hit.has(id));
+      if (!rest.length) break;
+      for (const x of await itunes('lookup', { id: rest.join(','), country })) {
+        hit.set(String(x.trackId), { kind: x.kind || '', bundleID: x.bundleId || '', version: x.version || '', icon: x.artworkUrl100 || x.artworkUrl60 || '', dev: x.artistName || '' });
+      }
+    }
+    for (const id of chunk) storeCache.set(id, hit.get(id) || null);
+  }
+}
 
 async function purchases({ refresh }) {
   const acc = await authInfo();
-  if (!acc.logged) return { apps: [], error: 'Войдите в Apple ID' };
-  const key = accountKey(acc.email);
-  let warning = '';
-  try {
-    if (refresh || !purchaseCache.has(key)) purchaseCache.set(key, await ipatoolPurchases());
-  } catch (e) { warning = e.message; }
+  if (!acc.logged) return { apps: [], subs: [], error: 'Войдите в Apple ID' };
   if (refresh) startHistorySync(acc.email);
-  const apps = purchaseCache.get(key) || [];
-  const site = readHistory(acc.email);
-  const have = new Set(apps.map((a) => String(a.id)));
-  const ids = [...new Set([...have, ...Object.keys(site)])];
-  let live = new Set(); const icons = {};
-  try {
-    for (let i = 0; i < ids.length; i += 150) {
-      for (const country of ['ru', 'us']) {
-        for (const x of await itunes('lookup', { id: ids.slice(i, i + 150).join(','), country })) {
-          live.add(String(x.trackId)); icons[x.trackId] = x.artworkUrl100 || x.artworkUrl60 || '';
-        }
-      }
-    }
-  } catch { live = null; }
-  const removed = (id) => live !== null && !live.has(String(id));
-  const norm = apps.map((a) => ({
-    id: a.id, name: a.name || a.bundleID || '?', bundleID: a.bundleID || '', version: a.version || '',
-    icon: icons[a.id] || site[a.id]?.icon || '', date: site[a.id]?.date || '', removed: removed(a.id),
-  }));
-  const extra = Object.entries(site).filter(([k]) => !have.has(k)).map(([k, v]) => ({
-    ...v, bundleID: '', version: '', icon: icons[k] || v.icon || '', removed: removed(k), site: true,
-  }));
-  return { apps: [...extra, ...norm], warning, account: acc };
+  const all = Object.values({ ...readHistory(acc.email), ...liveHistory.get(accountKey(acc.email)) })
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  // judged again on every read, so a better rule also applies to saved history
+  const category = (a) => categorize(a.kind, a.category === 'sub');
+  let apps = all.filter((a) => category(a) === 'app');
+  let warning = '';
+  try { await lookupStore(apps.map((a) => String(a.id))); } catch (e) { warning = `iTunes API: ${e.message}`; }
+  // the history covers Mac apps too; they cannot be installed on an iPhone
+  apps = apps.filter((a) => storeCache.get(String(a.id))?.kind !== 'mac-software');
+  return {
+    apps: apps.map((a) => {
+      const info = storeCache.get(String(a.id));
+      return { id: a.id, name: a.name, date: a.date || '', bundleID: info?.bundleID || '', version: info?.version || '', dev: info?.dev || '', icon: info?.icon || a.icon || '', removed: info === null };
+    }),
+    subs: all.filter((a) => category(a) === 'sub').map((a) => ({ id: a.id, name: a.name, dev: a.detail || '', date: a.date || '', icon: a.icon || '' })),
+    warning,
+  };
 }
 
 // ---------- Apple purchase history in an Electron window ----------
@@ -268,15 +238,23 @@ const hlog = (...a) => { try { fs.appendFileSync(HLOG, `${new Date().toISOString
 function startHistorySync(email) {
   if (historyJob && jobs.get(historyJob)?.status === 'running') return historyJob;
   historyJob = startJob('История покупок Apple', 'history', async (update) => {
-    const found = await collectHistory(email, (msg) => update({ log: msg }));
-    const total = saveHistory(email, found);
-    send('purchases-changed');
-    return `Получено с сайта Apple: ${Object.keys(found).length}, всего сохранено: ${total}`;
+    const key = accountKey(email);
+    try {
+      const found = await collectHistory(email, (msg) => update({ log: msg }), (partial) => {
+        liveHistory.set(key, partial);
+        send('purchases-changed');
+      });
+      saveHistory(email, found);
+      return `Получено с сайта Apple позиций: ${Object.keys(found).length}`;
+    } finally {
+      liveHistory.delete(key);
+      send('purchases-changed');
+    }
   });
   return historyJob;
 }
 
-async function collectHistory(email, progress) {
+async function collectHistory(email, progress, publish) {
   const expected = email.trim().toLowerCase();
   const ses = session.fromPartition(`persist:apple-${accountKey(email)}`);
   const hw = new BrowserWindow({
@@ -290,7 +268,7 @@ async function collectHistory(email, progress) {
   hw.webContents.on('did-start-navigation', (d) => { if (d.isMainFrame) enableNet(); });
   hw.webContents.on('dom-ready', enableNet);
   hw.webContents.setUserAgent(hw.webContents.getUserAgent().replace(/\s*(Electron|ipa-manager|IPA Manager)\/\S+/gi, ''));
-  const found = {}; const identities = new Set(); const typed = new Set();
+  const history = createHistory(); const identities = new Set(); const typed = new Set();
   const pending = new Map(); let responses = 0; let lastResponse = 0;
   const dbg = hw.webContents.debugger;
   hlog('start', email);
@@ -307,12 +285,12 @@ async function collectHistory(email, progress) {
         const { body, base64Encoded } = await dbg.sendCommand('Network.getResponseBody', { requestId: params.requestId });
         const data = JSON.parse(base64Encoded ? Buffer.from(body, 'base64').toString() : body);
         collectIdentities(data, identities);
-        if (new URL(url).hostname === 'reportaproblem.apple.com') {
-          const items = {}; walkItems(data, items);
-          if (Object.keys(items).length || /purchase|order|history/i.test(new URL(url).pathname)) {
-            Object.assign(found, appsOnly(items)); responses++; lastResponse = Date.now();
-            hlog('json', new URL(url).pathname, 'items', Object.keys(items).length, 'apps total', Object.keys(found).length);
-          }
+        const { hostname, pathname } = new URL(url);
+        if (hostname === 'reportaproblem.apple.com') {
+          if (pathname.includes('/purchase/search')) {
+            history.addSearch(data); responses++; lastResponse = Date.now();
+            hlog('json', pathname, 'records', count());
+          } else if (pathname.includes('/purchase/extended')) history.addTypes(data);
         }
       } catch (e) { hlog('body', url, e.message); }
       pending.delete(params.requestId);
@@ -331,6 +309,29 @@ async function collectHistory(email, progress) {
   const checkIdentity = async () => {
     for (const t of typed) if (t !== expected) await mismatch(t);
     if (identities.size && !identities.has(expected)) await mismatch([...identities][0]);
+  };
+
+  const count = () => Object.keys(history.records()).length;
+  // the page only loads media types for rows it renders, so request the rest the way it does
+  const resolveTypes = async () => {
+    for (const { dsid, ids } of history.unknown()) {
+      for (let i = 0; i < ids.length; i += 20) {
+        const url = `/api/purchase/extended/?fields=mediaType&ids=${ids.slice(i, i + 20).join(',')}`;
+        const data = await hw.webContents.executeJavaScript(`fetch(${JSON.stringify(url)}, { headers: {
+          'x-apple-rap2-api': '3.0.0', dsid: ${JSON.stringify(dsid)},
+          'x-apple-xsrf-token': sessionStorage.getItem('x-apple-xsrf-token') || '',
+        } }).then((r) => r.ok ? r.json() : r.status)`).catch((e) => e.message);
+        if (Array.isArray(data)) history.addTypes(data); else hlog('types failed', String(data));
+      }
+    }
+  };
+  let published = '';
+  const publishNew = async () => {
+    await resolveTypes();
+    await checkIdentity();
+    const partial = history.records({ classified: true });
+    const state = JSON.stringify(Object.values(partial).map((x) => [x.id, x.category]));
+    if (state !== published) { published = state; publish(partial); }
   };
 
   try {
@@ -377,7 +378,8 @@ async function collectHistory(email, progress) {
     let stable = 0; deadline = Date.now() + 600_000;
     while (Date.now() < deadline) {
       if (hw.isDestroyed() || !onHistory()) throw new Error('Соединение с историей покупок Apple прервано.');
-      const before = `${Object.keys(found).length}/${responses}`;
+      await publishNew();
+      const before = `${count()}/${responses}`;
       const clicked = await hw.webContents.executeJavaScript(`(() => {
         const re = new RegExp(${JSON.stringify(MORE.source)}, 'i');
         const btn = [...document.querySelectorAll('button, a, [role=button]')].find((b) => re.test((b.innerText || '').trim()) && !b.disabled && b.offsetParent);
@@ -395,23 +397,16 @@ async function collectHistory(email, progress) {
       if (clicked) hlog('clicked more');
       await sleep(1800);
       await checkIdentity();
-      if (before !== `${Object.keys(found).length}/${responses}` || clicked || pending.size || Date.now() - lastResponse < 5000) {
-        stable = 0; progress(`Получаю историю Apple… приложений: ${Object.keys(found).length}`);
+      if (before !== `${count()}/${responses}` || clicked || pending.size || Date.now() - lastResponse < 5000) {
+        stable = 0; progress(`Получаю историю Apple… позиций: ${count()}`);
       } else if (++stable >= 6) break;
     }
-    hlog('done scrolling, apps', Object.keys(found).length, 'responses', responses);
+    await publishNew();
+    const found = history.records();
+    const byType = {};
+    for (const x of Object.values(found)) byType[`${x.category}:${x.kind || '?'}`] = (byType[`${x.category}:${x.kind || '?'}`] || 0) + 1;
+    hlog('done scrolling, responses', responses, 'identities', identities.size, 'types', JSON.stringify(byType));
     if (!Object.keys(found).length && !EMPTY.test(await bodyText())) throw new Error('Apple не вернула записи приложений. Повторите обновление.');
-
-    // Final account check: if the site exposed no email, compare with ipatool's own purchase list.
-    if (!identities.size) {
-      const own = purchaseCache.get(accountKey(email)) || [];
-      const ids = new Set(own.map((a) => String(a.id)));
-      const siteIds = Object.keys(found);
-      if (ids.size >= 5 && siteIds.length >= 5 && !siteIds.some((id) => ids.has(id))) {
-        await ses.clearStorageData();
-        throw new Error(`История на сайте Apple не пересекается с покупками ${email} — похоже, на сайте другой Apple ID. Сессия сайта сброшена, войдите заново.`);
-      }
-    }
     return found;
   } finally {
     if (!hw.isDestroyed()) hw.destroy();
@@ -419,18 +414,19 @@ async function collectHistory(email, progress) {
 }
 
 function importFile(text, email) {
-  const data = JSON.parse(text); const found = {};
+  const data = JSON.parse(text); const history = createHistory();
+  const add = (body) => { history.addSearch(body); history.addTypes(body); };
   const entries = data?.log?.entries;
   if (entries) {
     for (const e of entries) {
       const c = e.response?.content || {};
       let t = c.text || '';
       if (c.encoding === 'base64') t = Buffer.from(t, 'base64').toString();
-      if (/^\s*[{[]/.test(t)) try { walkItems(JSON.parse(t), found); } catch { /* skip */ }
+      if (/^\s*[{[]/.test(t)) try { add(JSON.parse(t)); } catch { /* skip */ }
     }
-  } else walkItems(data, found);
-  const apps = appsOnly(found);
-  return { found: Object.keys(apps).length, total: saveHistory(email, apps) };
+  } else add(data);
+  const found = history.records();
+  return { found: Object.keys(found).length, total: saveHistory(email, found) };
 }
 
 // ---------- download / library ----------
@@ -560,32 +556,16 @@ async function devices() {
   }
 }
 
+const installing = new Set();
 function install({ udid, file }) {
   const local = path.join(DL_DIR, path.basename(file));
   if (!fs.existsSync(local)) throw new Error('Файл не найден');
+  // two copies writing the same file on the device would corrupt it
+  const key = `${udid} ${path.basename(file)}`;
+  if (installing.has(key)) throw new Error('Этот файл уже устанавливается');
+  installing.add(key);
   return startJob(`Установка · ${file}`, 'install', async (update) => {
-    const { services } = ios();
-    const remote = `/PublicStaging/${path.basename(file)}`;
-    const afc = await services.startAfcService(udid);
-    try {
-      await afc.createDirectory('/PublicStaging').catch(() => {});
-      const total = (await fsp.stat(local)).size; let sent = 0;
-      const out = await afc.createWriteStream(remote, { autoDestroy: true });
-      await new Promise((resolve, reject) => {
-        const inp = fs.createReadStream(local);
-        inp.on('data', (c) => { sent += c.length; update({ progress: 0.5 * sent / total, log: 'Копирую на iPhone…' }); });
-        out.on('finish', resolve).on('close', resolve).on('error', reject);
-        inp.on('error', reject);
-        inp.pipe(out);
-      });
-    } finally { afc.close(); }
-    update({ progress: 0.5, log: 'Устанавливаю…' });
-    const proxy = await services.startInstallationProxyService(udid);
-    try {
-      const msgs = await proxy.installApplication(remote, {}, 1_800_000);
-      const err = msgs.find((m) => m.Error);
-      if (err) throw new Error(`${err.Error}${err.ErrorDescription ? ': ' + err.ErrorDescription : ''}`);
-    } finally { proxy.close(); }
+    try { await installIpa({ ios: ios(), udid, local, update }); } finally { installing.delete(key); }
     return 'Установлено';
   });
 }

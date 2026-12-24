@@ -7,7 +7,8 @@
     "start": "node scripts/fetch-ipatool.mjs && electron .",
     "dist": "node scripts/fetch-ipatool.mjs darwin && electron-builder --mac --publish never",
     "dist:win": "node scripts/fetch-ipatool.mjs win32 && electron-builder --win --x64 --publish never",
-    "icon": "electron scripts/make-icon.js"
+    "icon": "electron scripts/make-icon.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "appium-ios-device": "^3.1.26",

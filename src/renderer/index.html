@@ -14,7 +14,7 @@
       <h1>Все ваши покупки. Даже удалённые.</h1>
       <p>Скачивайте IPA из своей истории App Store и ставьте на iPhone по USB.</p>
     </div>
-    <small>Пароль передаётся только в ipatool на этом компьютере</small>
+    <small>Пароль передаётся только Apple: странице входа и ipatool на этом компьютере</small>
   </div>
   <div class="login-side">
     <form id="loginForm" class="login-form">
@@ -24,11 +24,12 @@
         <label>Пароль<input id="pw" type="password" autocomplete="current-password" placeholder="••••••••" required></label>
       </div>
       <div id="step2" class="code-box" hidden>
-        <span>Код отправлен на ваши устройства Apple</span>
+        <span>Введите код с ваших устройств Apple</span>
+        <small id="pwHint">Проверить пароль заранее не получилось. Если код не пришёл, вернитесь и проверьте пароль.</small>
         <input id="cd" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000" aria-label="Код подтверждения">
       </div>
       <button id="lbtn" class="btn primary big">Войти</button>
-      <button type="button" id="back" class="btn ghost" hidden>Назад</button>
+      <button type="button" id="back" class="btn ghost" hidden>Изменить пароль</button>
       <p id="lmsg" class="msg" aria-live="polite"></p>
     </form>
   </div>
@@ -62,7 +63,7 @@
       <div class="toolbar">
         <label class="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="pf" placeholder="Название, bundle id или ID" aria-label="Фильтр"></label>
         <div class="chips" role="group" aria-label="Фильтр">
-          <button class="chip on" data-f="all">Все</button><button class="chip" data-f="removed">Удалённые</button><button class="chip" data-f="site">Только с сайта</button>
+          <button class="chip on" data-f="all">Приложения</button><button class="chip" data-f="removed">Удалённые</button><button class="chip" data-f="subs">Подписки</button>
         </div>
       </div>
       <div id="pur" class="grid"></div>
