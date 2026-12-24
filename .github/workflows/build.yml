@@ -1,0 +1,43 @@
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - if: runner.os == 'macOS'
+        run: npm run dist
+      - if: runner.os == 'macOS'
+        run: node scripts/smoke.mjs "dist/mac-universal/IPA Manager.app/Contents/MacOS/IPA Manager"
+
+      - if: runner.os == 'Windows'
+        run: npm run dist:win
+      - if: runner.os == 'Windows'
+        name: Install silently and smoke test the installed app
+        shell: pwsh
+        run: |
+          $setup = Get-Item dist/*-windows-x64.exe
+          Start-Process $setup.FullName -ArgumentList '/S', "/D=$env:RUNNER_TEMP\ipam" -Wait
+          node scripts/smoke.mjs "$env:RUNNER_TEMP\ipam\IPA Manager.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ runner.os }}
+          path: |
+            dist/*.dmg
+            dist/*.exe
+            smoke/

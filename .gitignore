@@ -6,3 +6,4 @@ resources/bin/
 .purchase_history/
 site_purchases.json
 downloads/
+smoke/

@@ -1,19 +1,25 @@
 {
   "name": "ipa-manager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Скачивание IPA из покупок App Store и установка на iPhone",
   "main": "src/main.js",
   "scripts": {
     "start": "node scripts/fetch-ipatool.mjs && electron .",
-    "dist": "node scripts/fetch-ipatool.mjs && electron-builder --mac",
+    "dist": "node scripts/fetch-ipatool.mjs darwin && electron-builder --mac --publish never",
+    "dist:win": "node scripts/fetch-ipatool.mjs win32 && electron-builder --win --x64 --publish never",
     "icon": "electron scripts/make-icon.js"
   },
   "dependencies": {
-    "appium-ios-device": "^3.1.26"
+    "appium-ios-device": "^3.1.26",
+    "bplist-parser": "^0.9.0",
+    "plist": "^4.0.0",
+    "yauzl": "^3.4.0"
   },
   "devDependencies": {
+    "bplist-creator": "^0.1.1",
     "electron": "^45.8.2",
-    "electron-builder": "^26.18.0"
+    "electron-builder": "^26.18.0",
+    "zip-stream": "^7.0.5"
   },
   "productName": "IPA Manager",
   "private": true,
@@ -23,14 +29,9 @@
     "files": [
       "src/**/*",
       "package.json",
+      "build/icon.png",
       "!node_modules/sharp/**",
       "!node_modules/@img/**"
-    ],
-    "extraResources": [
-      {
-        "from": "resources/bin",
-        "to": "bin"
-      }
     ],
     "mac": {
       "category": "public.app-category.utilities",
@@ -44,10 +45,45 @@
       ],
       "identity": null,
       "x64ArchFiles": "**/bin/ipatool",
-      "icon": "build/icon.icns"
+      "icon": "build/icon.icns",
+      "extraResources": [
+        {
+          "from": "resources/bin",
+          "to": "bin",
+          "filter": [
+            "ipatool"
+          ]
+        }
+      ]
     },
     "directories": {
       "output": "dist"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "resources/bin",
+          "to": "bin",
+          "filter": [
+            "ipatool.exe"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "IPA-Manager-${version}-windows-x64.${ext}"
     }
   }
 }

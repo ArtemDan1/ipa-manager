@@ -2,6 +2,8 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const call = window.api.call;
+const WIN = window.api.platform === 'win32';
+document.documentElement.dataset.os = window.api.platform;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const TINTS = ['#2F80ED', '#17181C', '#E8553D', '#0F8A7E', '#8A4FD8', '#C98A0C', '#1E9E63', '#D6336C', '#3346D3'];
 const tint = (s) => TINTS[[...String(s)].reduce((a, c) => a + c.charCodeAt(0), 0) % TINTS.length];
@@ -141,7 +143,7 @@ async function loadLib() {
     return `<div class="item">${icon({ name: title, icon: f.icon }, 'sm')}
     <div class="card-body"><b>${esc(title)}</b><span class="mono">${esc(sub)}</span>${acc}</div>
     <button class="btn primary sm" data-inst="${esc(f.file)}">Установить</button>
-    <button class="icon-btn" data-reveal="${esc(f.file)}" aria-label="Показать в Finder"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></svg></button>
+    <button class="icon-btn" data-reveal="${esc(f.file)}" aria-label="Показать в папке"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></svg></button>
     <button class="icon-btn danger" data-del="${esc(f.file)}" aria-label="Удалить"><svg viewBox="0 0 24 24"><path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13"/></svg></button></div>`;
   }).join('')
     || '<div class="empty">Пока пусто — скачайте что-нибудь из покупок</div>';
@@ -154,11 +156,11 @@ async function loadDevs() {
   $('#devBox').innerHTML = devs.map((d) => `<button class="dev ${d.udid === selDev ? 'sel' : ''}" data-dev="${esc(d.udid)}">
     <svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg>
     <span><b>${esc(d.name)}</b><small>${esc(d.error || [d.ios && 'iOS ' + d.ios, d.conn === 'USB' ? 'USB' : 'Wi‑Fi (та же сеть)'].filter(Boolean).join(' · '))}</small></span><i class="dot"></i></button>`).join('')
-    || '<div class="dev-empty">Подключите iPhone по USB, разблокируйте его и нажмите «Доверять».</div>';
+    || `<div class="dev-empty">${esc(r.error || 'Подключите iPhone по USB, разблокируйте его и нажмите «Доверять».')}</div>`;
   $('#devBox').insertAdjacentHTML('beforeend', `<details class="dev-hint"><summary>Как подключить без провода</summary><ol>
     <li>Один раз подключите iPhone кабелем, разблокируйте и нажмите «Доверять».</li>
-    <li>В Finder выберите iPhone → вкладка «Основные» → включите «Показывать этот iPhone, когда он подключен к Wi‑Fi».</li>
-    <li>Отключите кабель. Пока iPhone и Mac в одной сети, он будет здесь с пометкой «Wi‑Fi».</li></ol>
+    <li>${WIN ? 'В «Устройствах Apple» или iTunes выберите iPhone и' : 'В Finder выберите iPhone → вкладка «Основные» →'} включите «Показывать этот iPhone, когда он подключен к Wi‑Fi».</li>
+    <li>Отключите кабель. Пока iPhone и ${WIN ? 'компьютер' : 'Mac'} в одной сети, он будет здесь с пометкой «Wi‑Fi».</li></ol>
     <small>Чужие iPhone без «Доверять» не видны — так устроена защита iOS. По Wi‑Fi держите iPhone разблокированным.</small></details>`);
 }
 $('#devRefresh').onclick = loadDevs;

@@ -1,10 +1,17 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, session, shell, dialog } = require('electron');
-const { spawn } = require('child_process');
+const { app, BrowserWindow, ipcMain, session, shell, dialog, safeStorage } = require('electron');
+const { spawn, execFileSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const { ipaMeta } = require('./ipa-meta');
+
+const WIN = process.platform === 'win32';
+const IPATOOL_BIN = WIN ? 'ipatool.exe' : 'ipatool';
+// a second copy would kill the first one's ipatool during startup cleanup
+if (!app.requestSingleInstanceLock()) app.exit(0);
+app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
 
 const USER_DIR = app.getPath('userData');
 const DL_DIR = path.join(USER_DIR, 'downloads');
@@ -47,11 +54,27 @@ function cancelJob(id) {
 // ---------- ipatool ----------
 function ipatoolPath() {
   const bundled = app.isPackaged
-    ? path.join(process.resourcesPath, 'bin', 'ipatool')
-    : path.join(__dirname, '..', 'resources', 'bin', 'ipatool');
+    ? path.join(process.resourcesPath, 'bin', IPATOOL_BIN)
+    : path.join(__dirname, '..', 'resources', 'bin', IPATOOL_BIN);
   if (fs.existsSync(bundled)) return bundled;
+  if (WIN) return IPATOOL_BIN;
   for (const p of ['/opt/homebrew/bin/ipatool', '/usr/local/bin/ipatool']) if (fs.existsSync(p)) return p;
   return 'ipatool';
+}
+
+// Windows has no system keychain backend in ipatool, only an encrypted file that
+// needs a passphrase. Generate one per install and keep it protected by DPAPI.
+let passphrase = null;
+function keychainArgs() {
+  if (!WIN) return [];
+  if (!passphrase) {
+    const file = path.join(USER_DIR, 'keychain.bin');
+    try { passphrase = safeStorage.decryptString(fs.readFileSync(file)); } catch {
+      passphrase = crypto.randomBytes(24).toString('hex');
+      fs.writeFileSync(file, safeStorage.encryptString(passphrase));
+    }
+  }
+  return ['--keychain-passphrase', passphrase];
 }
 
 const children = new Set();
@@ -59,7 +82,7 @@ function killChildren() { for (const c of children) try { c.kill('SIGKILL'); } c
 
 function ipatool(args, { timeout = 600_000, onLine, onSpawn } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(ipatoolPath(), [...args, '--format', 'json', '--non-interactive'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(ipatoolPath(), [...args, ...keychainArgs(), '--format', 'json', '--non-interactive'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     children.add(child); onSpawn && onSpawn(child);
     child.on('exit', () => children.delete(child));
     let out = '';
@@ -261,6 +284,7 @@ async function collectHistory(email, progress) {
     webPreferences: { session: ses, contextIsolation: true, sandbox: true, backgroundThrottling: false },
   });
   historyWin = hw;
+  if (WIN) hw.removeMenu();
   // (re)enable network capture once a renderer exists, and after every renderer swap
   const enableNet = () => dbg.sendCommand('Network.enable', { maxResourceBufferSize: 50 << 20, maxTotalBufferSize: 200 << 20 }).catch((e) => hlog('network', e.message));
   hw.webContents.on('did-start-navigation', (d) => { if (d.isMainFrame) enableNet(); });
@@ -448,7 +472,7 @@ function download({ id, bundle, name }) {
       for (const f of await fsp.readdir(DL_DIR)) {
         if (!f.includes('.tmp')) continue;
         const p = path.join(DL_DIR, f); const st = await fsp.stat(p).catch(() => null);
-        if (st && st.mtimeMs >= t0 - 5000) await fsp.rm(p, { recursive: true, force: true });
+        if (st && st.mtimeMs >= t0 - 5000) await fsp.rm(p, { recursive: true, force: true, maxRetries: 10 });
       }
       throw new Error('Отменено');
     }
@@ -476,20 +500,6 @@ async function appInfo(id) {
     if (x) return { size: Number(x.fileSizeBytes) || 0, name: x.trackName, icon: x.artworkUrl100 || x.artworkUrl60 || '', bundleID: x.bundleId, version: x.version };
   }
   return null;
-}
-
-// name/bundle from iTunesMetadata.plist inside the IPA (works for apps removed from App Store)
-function ipaMeta(file) {
-  return new Promise((resolve) => {
-    const { execFile } = require('child_process');
-    execFile('/usr/bin/unzip', ['-p', file, 'iTunesMetadata.plist'], { encoding: 'buffer', maxBuffer: 8 << 20 }, (err, plist) => {
-      if (err || !plist.length) return resolve(null);
-      const p = execFile('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], (e, out) => {
-        try { const d = JSON.parse(out); resolve({ name: d.itemName || '', bundleID: d.softwareVersionBundleId || '', icon: d.artworkURL || '' }); } catch { resolve(null); }
-      });
-      p.stdin.end(plist);
-    });
-  });
 }
 
 async function library() {
@@ -542,7 +552,12 @@ async function devices() {
     }));
     list.sort((a, b) => (a.conn === 'USB' ? 0 : 1) - (b.conn === 'USB' ? 0 : 1));
     return { devices: list };
-  } catch (e) { return { devices: [], error: e.message }; }
+  } catch (e) {
+    const error = WIN && /usbmuxd|ECONNREFUSED/i.test(e.message)
+      ? 'Не найдена служба Apple для связи с iPhone. Установите приложение «Устройства Apple» из Microsoft Store (или iTunes), подключите iPhone и нажмите обновить.'
+      : e.message;
+    return { devices: [], error };
+  }
 }
 
 function install({ udid, file }) {
@@ -601,7 +616,7 @@ const handlers = {
   devices: () => devices(),
   install: (b) => ({ job: install(b) }),
   delete: async ({ file }) => {
-    await fsp.rm(path.join(DL_DIR, path.basename(file)), { force: true });
+    await fsp.rm(path.join(DL_DIR, path.basename(file)), { force: true, maxRetries: 3 });
     const meta = readMeta(); delete meta[path.basename(file)]; writeMeta(meta);
     return { ok: true };
   },
@@ -619,9 +634,10 @@ app.whenReady().then(() => {
   if (process.platform === 'darwin' && !app.isPackaged && fs.existsSync(ICON)) app.dock.setIcon(ICON);
   win = new BrowserWindow({ icon: ICON,
     width: 1280, height: 820, minWidth: 900, minHeight: 600, title: 'IPA Manager',
-    titleBarStyle: 'hiddenInset', backgroundColor: '#FAFAF8',
+    ...(process.platform === 'darwin' && { titleBarStyle: 'hiddenInset' }), backgroundColor: '#FAFAF8',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, sandbox: true },
   });
+  if (WIN) win.removeMenu();
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
 });
@@ -630,4 +646,18 @@ app.on('before-quit', killChildren);
 process.on('exit', killChildren);
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { killChildren(); app.quit(); });
 // ipatool left over from a crashed/force-killed previous run of this app
-try { require('child_process').execFileSync('/usr/bin/pkill', ['-f', `ipatool .*${USER_DIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`]); } catch { /* none */ }
+function killLeftovers() {
+  try {
+    if (WIN) {
+      // only our own bundled binary, never another ipatool the user may be running
+      const exe = ipatoolPath();
+      if (!path.isAbsolute(exe)) return;
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        'Get-Process ipatool -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:IPATOOL_EXE } | Stop-Process -Force'],
+        { env: { ...process.env, IPATOOL_EXE: exe }, windowsHide: true, timeout: 10_000, stdio: 'ignore' });
+    } else {
+      execFileSync('/usr/bin/pkill', ['-f', `ipatool .*${USER_DIR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`]);
+    }
+  } catch { /* none */ }
+}
+killLeftovers();

@@ -10,8 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="https://img.shields.io/badge/скачать-.dmg-3346D3" alt="Скачать"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/скачать-.dmg%20%7C%20.exe-3346D3" alt="Скачать"></a>
   <img src="https://img.shields.io/badge/macOS%2013+-Apple%20Silicon%20%7C%20Intel-1d1f23" alt="macOS 13+, Apple Silicon и Intel">
+  <img src="https://img.shields.io/badge/Windows%2010%2F11-x64-1d1f23" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/Electron-45-1d1f23" alt="Electron 45">
 </p>
 
@@ -34,7 +35,7 @@
 - По USB или по Wi‑Fi, если iPhone в той же сети
 - Для каждого файла видно, с какого Apple ID он скачан
 
-Ничего доустанавливать не нужно: ipatool уже внутри, а libimobiledevice, Python и внешний браузер не требуются.
+ipatool уже внутри, а libimobiledevice, Python и внешний браузер не требуются. Только на Windows для связи с iPhone нужны «Устройства Apple» или iTunes.
 
 <p align="center">
   <img src="docs/library.png" alt="Библиотека и подключённый iPhone" width="900">
@@ -42,13 +43,23 @@
 
 ## Установка
 
-1. Скачайте `.dmg` со страницы [релизов](../../releases/latest). Сборка одна для Apple Silicon и Intel.
+Обе сборки лежат на странице [релизов](../../releases/latest).
+
+### macOS
+
+1. Скачайте `.dmg`. Сборка одна для Apple Silicon и Intel.
 2. Перетащите IPA Manager в «Программы».
 3. Приложение не подписано сертификатом Apple, поэтому macOS заблокирует первый запуск. Снимите карантин:
 
    ```bash
    xattr -cr "/Applications/IPA Manager.app"
    ```
+
+### Windows
+
+1. Скачайте `IPA-Manager-…-windows-x64.exe` и запустите.
+2. Установщик не подписан: если SmartScreen остановит запуск, нажмите «Подробнее» → «Выполнить в любом случае».
+3. Для связи с iPhone установите [«Устройства Apple»](https://apps.microsoft.com/detail/9np83lwlpz9k) из Microsoft Store (подойдёт и iTunes). Без них скачивание работает, а установка на телефон нет.
 
 ## Как пользоваться
 
@@ -57,7 +68,7 @@
 3. Скачайте нужное приложение, оно появится в «Библиотеке».
 4. Подключите iPhone, разблокируйте его, нажмите «Доверять», затем «Установить».
 
-Чтобы работать без провода, один раз подключите iPhone кабелем и включите в Finder «Показывать этот iPhone, когда он подключен к Wi‑Fi».
+Чтобы работать без провода, один раз подключите iPhone кабелем и включите «Показывать этот iPhone, когда он подключен к Wi‑Fi» (на Mac в Finder, на Windows в «Устройствах Apple» или iTunes).
 
 ### Ограничения
 
@@ -68,7 +79,7 @@
 
 Пароль передаётся только ipatool, который выполняет вход в Apple. Своего сервера у приложения нет. Названия и иконки запрашиваются у iTunes API.
 
-Файлы хранятся в `~/Library/Application Support/IPA Manager/`:
+Файлы хранятся в `~/Library/Application Support/IPA Manager/` на macOS и в `%APPDATA%\IPA Manager\` на Windows:
 
 | Путь | Содержимое |
 |---|---|
@@ -78,12 +89,13 @@
 
 ## Разработка
 
-Нужны macOS и Node.js.
+Нужен Node.js.
 
 ```bash
 npm install
 npm start       # запуск
-npm run dist    # dist/IPA Manager-*.dmg (universal)
+npm run dist      # dist/IPA Manager-*.dmg (universal, только на macOS)
+npm run dist:win  # dist/IPA-Manager-*-windows-x64.exe
 npm run icon    # пересобрать иконку
 ```
 
@@ -94,7 +106,8 @@ npm run icon    # пересобрать иконку
 | `src/main.js` | ipatool, история покупок, загрузки, установка на устройство |
 | `src/preload.js` | мост между окном и основным процессом |
 | `src/renderer/` | интерфейс |
-| `scripts/` | загрузка ipatool и сборка иконки |
+| `src/ipa-meta.js` | название и bundle ID из IPA |
+| `scripts/` | загрузка ipatool, сборка иконки, smoke-тест сборки |
 
 ## Благодарности
 
